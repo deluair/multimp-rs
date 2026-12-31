@@ -37,10 +37,13 @@ pub(super) fn inverse_wishart(scale: &Matrix, df: usize, r: &mut StdRng) -> Resu
 }
 fn patterns(x: &Matrix) -> BTreeMap<Vec<bool>, Vec<usize>> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
+    let mut mask = vec![false; x.ncols()];
     for i in 0..x.nrows() {
-        let mask: Vec<_> = x.row(i).iter().map(|v| v.is_nan()).collect();
+        for (j, m) in mask.iter_mut().enumerate() {
+            *m = x[(i, j)].is_nan();
+        }
         if mask.contains(&true) {
-            groups.entry(mask).or_default().push(i);
+            groups.entry(mask.clone()).or_default().push(i);
         }
     }
     groups
@@ -108,6 +111,17 @@ fn augment<T>(
             }
         }
         check(v.len() > 1, "too few observed values")?;
+        check(v.iter().any(|&a| a != v[0]), "constant observed column")?;
+        for k in 0..j {
+            check(
+                (0..n)
+                    .filter(|&i| data[(i, j)].is_finite() && data[(i, k)].is_finite())
+                    .take(2)
+                    .count()
+                    == 2,
+                "insufficient jointly observed values",
+            )?;
+        }
         for a in x.column_mut(j).iter_mut() {
             if a.is_nan() {
                 *a = v[r.random_range(0..v.len())];
@@ -217,6 +231,7 @@ pub fn reference_based(
             a.validate(p)?;
             b.validate(p)?;
             let mut x = data.clone();
+            let mut hybrids = BTreeMap::new();
             for ((k, mask), rows) in &groups {
                 let mut post = mask.clone();
                 if let Some(k) = *k {
@@ -232,7 +247,10 @@ pub fn reference_based(
                     }
                     post[..k].fill(false);
                     if post.contains(&true) {
-                        draw(&mut x, rows, &post, &hybrid(a, b, k, method)?, &mut r)?;
+                        if let std::collections::btree_map::Entry::Vacant(slot) = hybrids.entry(k) {
+                            slot.insert(hybrid(a, b, k, method)?);
+                        }
+                        draw(&mut x, rows, &post, &hybrids[&k], &mut r)?;
                     }
                 } else {
                     draw(&mut x, rows, &post, b, &mut r)?;

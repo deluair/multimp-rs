@@ -1,5 +1,5 @@
+use super::regression::Basis;
 use super::*;
-use rand::seq::SliceRandom;
 use rand_distr::Gamma;
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
@@ -14,69 +14,89 @@ pub enum Schedule {
     Fcs { burn: usize, thin: usize },
 }
 
-fn linear(
-    x: &Matrix,
-    y: &Vector,
-    z: &Matrix,
-    donors: Option<usize>,
-    r: &mut StdRng,
-) -> Result<Vector> {
-    let (n, p) = x.shape();
-    check(n > p, "insufficient regression observations")?;
-    let qr = x.clone().qr();
-    let upper = qr.r();
-    let tolerance = f64::EPSILON * n as f64 * upper.amax();
-    check(
-        upper.diagonal().iter().all(|v| v.abs() > tolerance),
-        "rank deficient regression",
-    )?;
-    let mut qty = y.clone();
-    qr.q_tr_mul(&mut qty);
-    let beta = upper
-        .solve_upper_triangular(&qty.rows(0, p))
-        .ok_or("singular regression")?;
-    let sigma = (qty.rows(p, n - p).norm_squared() / chi(n - p, r)).sqrt();
-    let b = &beta + upper.solve_upper_triangular(&noise(p, r)).unwrap() * sigma;
-    let mut prediction = z * b;
-    check(
-        prediction.iter().all(|v| v.is_finite()),
-        "regression overflow",
-    )?;
-    if let Some(k) = donors {
-        check(k > 0 && k <= n, "invalid donor count")?;
-        let fitted = x * beta;
-        let mut order: Vec<_> = (0..n).collect();
-        order.shuffle(r);
-        order.sort_by(|&a, &b| fitted[a].total_cmp(&fitted[b]));
-        for t in prediction.iter_mut() {
-            let mut hi = order.partition_point(|&i| fitted[i] < *t);
-            let mut lo = hi;
-            // A uniform rank among k nearest type-1 matches.
-            for _ in 0..k {
-                let left = if lo == 0 {
-                    false
-                } else if hi == n {
-                    true
-                } else {
-                    let a = (*t - fitted[order[lo - 1]]).abs();
-                    let b = (fitted[order[hi]] - *t).abs();
-                    a < b || (a == b && r.random())
-                };
-                if left {
-                    lo -= 1;
-                } else {
-                    hi += 1;
-                }
-            }
-            let i = r.random_range(lo..hi);
-            *t = y[order[i]];
-        }
-    } else {
-        for t in prediction.iter_mut() {
-            *t += sigma * r.sample::<f64, _>(StandardNormal);
-        }
+// Reuse the fitted design and sorted observed scores while all predictors are fixed.
+struct Linear {
+    theta: Vector,
+    projected: Matrix,
+    rss: f64,
+    df: usize,
+    donors: Option<(usize, Vec<(f64, f64)>)>,
+}
+impl Linear {
+    fn fit(x: &Matrix, y: &Vector, z: &Matrix, method: Method) -> Result<Self> {
+        let Basis { q, map } = Basis::new(x)?;
+        let theta = q.tr_mul(y);
+        let fitted = x * (&map * &theta);
+        let rss = (y - &fitted).norm_squared();
+        check(rss.is_finite(), "regression overflow")?;
+        let donors = if let Method::Pmm(k) = method {
+            check(k > 0 && k <= y.len(), "invalid donor count")?;
+            let mut order: Vec<_> = fitted.iter().copied().zip(y.iter().copied()).collect();
+            order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            Some((k, order))
+        } else {
+            None
+        };
+        Ok(Self {
+            theta,
+            projected: z * map,
+            rss,
+            df: x.nrows() - q.ncols(),
+            donors,
+        })
     }
-    Ok(prediction)
+    fn draw(&self, r: &mut StdRng) -> Result<Vector> {
+        let sigma = (self.rss / chi(self.df, r)).sqrt();
+        let mut prediction = &self.projected * (&self.theta + noise(self.theta.len(), r) * sigma);
+        check(
+            prediction.iter().all(|v| v.is_finite()),
+            "regression overflow",
+        )?;
+        if let Some((k, order)) = &self.donors {
+            for t in prediction.iter_mut() {
+                let target = *t;
+                let split = order.partition_point(|a| a.0 < target);
+                let mut hi = split;
+                let mut lo = hi;
+                // Select a uniform nearest-neighbor rank, then randomize that
+                // distance across ALL ties, even those beyond the k boundary.
+                let mut index = 0;
+                for _ in 0..=r.random_range(0..*k) {
+                    if lo > 0
+                        && (hi == order.len() || target - order[lo - 1].0 <= order[hi].0 - target)
+                    {
+                        lo -= 1;
+                        index = lo;
+                    } else {
+                        index = hi;
+                        hi += 1;
+                    }
+                }
+                let dist = |i: usize| (target - order[i].0).abs();
+                let d = dist(index);
+                {
+                    let left = &order[..split];
+                    let right = &order[split..];
+                    let start = left.partition_point(|a| target - a.0 > d);
+                    let end = left.partition_point(|a| target - a.0 >= d);
+                    let a = right.partition_point(|a| a.0 - target < d);
+                    let b = right.partition_point(|a| a.0 - target <= d);
+                    let pick = r.random_range(0..end - start + b - a);
+                    index = if pick < end - start {
+                        start + pick
+                    } else {
+                        split + a + (pick - (end - start))
+                    };
+                }
+                *t = order[index].1;
+            }
+        } else {
+            for t in prediction.iter_mut() {
+                *t += sigma * r.sample::<f64, _>(StandardNormal);
+            }
+        }
+        Ok(prediction)
+    }
 }
 fn logistic(x: &Matrix, y: &Vector, z: &Matrix, r: &mut StdRng) -> Result<Vector> {
     check(
@@ -236,12 +256,15 @@ pub fn chained(
             .filter(|&a| a < j || (a > j && matches!(schedule, Schedule::Fcs { .. })))
             .collect();
         let y = Vector::from_iterator(obs.len(), obs.iter().map(|&i| data[(i, j)]));
-        plans.push((j, obs, mis, cols, y));
+        let fixed = cols
+            .iter()
+            .all(|&a| data.column(a).iter().all(|v| v.is_finite()));
+        plans.push((j, obs, mis, cols, y, fixed, None::<Linear>));
     }
     let mut out = Vec::new();
     for iter in 0..=m {
         for _ in 0..if iter == 0 { burn } else { thin } {
-            for (j, obs, mis, cols, y) in &plans {
+            for (j, obs, mis, cols, y, fixed, cached) in &mut plans {
                 let design = |rows: &[usize]| {
                     Matrix::from_fn(rows.len(), cols.len() + 1, |i, a| {
                         if a == 0 {
@@ -251,13 +274,23 @@ pub fn chained(
                         }
                     })
                 };
-                let x = design(obs);
-                let z = design(mis);
-                let pred = match methods[*j] {
-                    Method::Regression => linear(&x, y, &z, None, &mut r)?,
-                    Method::Pmm(k) => linear(&x, y, &z, Some(k), &mut r)?,
-                    Method::Logistic => logistic(&x, y, &z, &mut r)?,
-                    Method::Discriminant => discriminant(&x, y, &z, &mut r)?,
+                let pred = if let Some(model) = cached.as_ref() {
+                    model.draw(&mut r)?
+                } else {
+                    let x = design(obs);
+                    let z = design(mis);
+                    match methods[*j] {
+                        method @ (Method::Regression | Method::Pmm(_)) => {
+                            let fit = Linear::fit(&x, y, &z, method)?;
+                            let pred = fit.draw(&mut r)?;
+                            if *fixed {
+                                *cached = Some(fit);
+                            }
+                            pred
+                        }
+                        Method::Logistic => logistic(&x, y, &z, &mut r)?,
+                        Method::Discriminant => discriminant(&x, y, &z, &mut r)?,
+                    }
                 };
                 for (&i, &v) in mis.iter().zip(&pred) {
                     check(v.is_finite(), "nonfinite prediction")?;

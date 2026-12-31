@@ -40,3 +40,38 @@ fn chi(n: usize, r: &mut StdRng) -> f64 {
 fn noise(n: usize, r: &mut StdRng) -> Vector {
     Vector::from_fn(n, |_, _| r.sample(StandardNormal))
 }
+
+mod input;
+pub use input::*;
+mod regression;
+pub use regression::*;
+
+/// Classical split R-hat for equal-length scalar traces, one column per chain.
+/// Drops the middle draw for odd lengths. Constant traces have undefined R-hat.
+pub fn split_rhat(traces: &Matrix) -> Result<f64> {
+    let n = traces.nrows() / 2;
+    check(
+        n >= 2 && traces.ncols() >= 2 && traces.iter().all(|x| x.is_finite()),
+        "need two finite chains with four draws each",
+    )?;
+    let mut centers = Vec::new();
+    let mut rss = 0.;
+    for col in traces.column_iter() {
+        for start in [0, traces.nrows() - n] {
+            let v = col.rows(start, n);
+            let mean = v.mean();
+            centers.push(mean);
+            rss += v.iter().map(|a| (a - mean).powi(2)).sum::<f64>();
+        }
+    }
+    let k = centers.len() as f64;
+    let within = rss / k / (n - 1) as f64;
+    let grand = centers.iter().sum::<f64>() / k;
+    let between = centers.iter().map(|a| (a - grand).powi(2)).sum::<f64>() / (k - 1.);
+    let value = (1. - 1. / n as f64 + between / within).sqrt();
+    check(
+        within.is_finite() && value.is_finite(),
+        "degenerate chain variance",
+    )?;
+    Ok(value)
+}

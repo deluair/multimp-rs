@@ -1,11 +1,22 @@
+mod sensitivity;
 use multimp_core::*;
 use std::{
     env,
-    io::{self, BufRead},
+    fs::File,
+    io::{self, BufReader},
 };
 fn run() -> std::result::Result<(), String> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    let usage = "usage: multimp-cli pool [df] | mcmc M seed burn thin | monotone M seed methods | fcs M seed burn thin methods; numeric CSV on stdin";
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    let usage = "usage: multimp-cli pool [df] | mnar M seed burn thin j2r|cr|cir control:active,... | wald K | mcmc M seed burn thin | monotone M seed methods | fcs M seed burn thin methods | ols classical|hc0..hc3|crv1..crv3|hac:L|boot:B:seed ; append --csv FILE columns or --json FILE columns, default headerless CSV stdin";
+    let source = if let Some(i) = args.iter().position(|s| s == "--csv" || s == "--json") {
+        let tail = args.split_off(i);
+        if tail.len() != 3 {
+            return Err(usage.into());
+        }
+        Some(tail)
+    } else {
+        None
+    };
     let arg = |i: usize| args.get(i).map(String::as_str).ok_or(usage);
     let number = |i| arg(i)?.parse::<usize>().map_err(|_| "invalid integer");
     let op = arg(0)?;
@@ -13,24 +24,89 @@ fn run() -> std::result::Result<(), String> {
         println!("{usage}");
         return Ok(());
     }
-    let mut values = Vec::new();
-    let mut cols = None;
-    for line in io::stdin().lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        let start = values.len();
-        for field in line.split(',') {
-            values.push(match field.trim() {
-                "" | "NA" => f64::NAN,
-                s => s.parse().map_err(|_| "invalid number")?,
-            });
+    let data = if let Some(source) = source {
+        let file = BufReader::new(File::open(&source[1]).map_err(|e| e.to_string())?);
+        let cols = source[2].split(',').collect::<Vec<_>>();
+        if source[0] == "--csv" {
+            read_csv(file, &cols)?
+        } else {
+            read_json(file, &cols)?
         }
-        let n = values.len() - start;
-        if cols.replace(n).is_some_and(|c| c != n) {
-            return Err("ragged input".into());
-        }
+    } else {
+        read_csv(io::stdin().lock(), &[])?
+    };
+    if op == "mnar" {
+        return sensitivity::run(&data, &args);
     }
-    let p = cols.ok_or("empty input")?;
-    let data = Matrix::from_row_slice(values.len() / p, p, &values);
+    let p = data.ncols();
+    if op == "ols" && args.len() == 2 {
+        let kind = arg(1)?;
+        let clustered = kind.starts_with("crv");
+        if clustered && p < 2 {
+            return Err("cluster id required last".into());
+        }
+        let mut ids = Vec::new();
+        if clustered {
+            for &v in data.column(p - 1).iter() {
+                if !v.is_finite() {
+                    return Err("invalid cluster".into());
+                }
+                ids.push((v + 0.).to_bits());
+            }
+        }
+        let params: Vec<_> = kind.split(':').collect();
+        let errors = match params.as_slice() {
+            ["classical"] => Errors::Classical,
+            ["hc0"] => Errors::Hc0,
+            ["hc1"] => Errors::Hc1,
+            ["hc2"] => Errors::Hc2,
+            ["hc3"] => Errors::Hc3,
+            ["crv1"] => Errors::Crv1(&ids),
+            ["crv2"] => Errors::Crv2(&ids),
+            ["crv3"] => Errors::Crv3(&ids),
+            ["hac", l] => Errors::Hac(l.parse().map_err(|_| "invalid lag")?),
+            ["boot", b, r] => Errors::Bootstrap {
+                draws: b.parse().map_err(|_| "invalid draws")?,
+                seed: r.parse().map_err(|_| "invalid seed")?,
+            },
+            _ => return Err(usage.into()),
+        };
+        let x = Matrix::from_fn(data.nrows(), p - usize::from(clustered), |i, j| {
+            if j == 0 { 1. } else { data[(i, j)] }
+        });
+        let fit = ols(&x, &data.column(0).into_owned(), errors)?;
+        println!("term,estimate,variance,rank,residual_df,rss,max_leverage");
+        for (i, b) in fit.coefficients.iter().enumerate() {
+            println!(
+                "{i},{b},{},{},{},{},{}",
+                fit.covariance[(i, i)],
+                fit.rank,
+                fit.residual_df,
+                fit.rss,
+                fit.max_leverage
+            );
+        }
+        return Ok(());
+    }
+    if op == "wald" && args.len() == 2 {
+        let k = number(1)?;
+        if k == 0 || k > p || k + k * (k + 1) / 2 != p {
+            return Err("expected K estimates followed by lower triangle in row order".into());
+        }
+        let mut q = Vec::new();
+        let mut u = Vec::new();
+        for row in data.row_iter() {
+            q.push(Vector::from_fn(k, |i, _| row[i]));
+            u.push(Matrix::from_fn(k, k, |i, j| {
+                let a = i.max(j);
+                row[k + a * (a + 1) / 2 + i.min(j)]
+            }));
+        }
+        let w = wald(&q, &u, &Matrix::identity(k, k), &Vector::zeros(k))?;
+        println!("statistic,df,p_value");
+        println!("{},{},{}", w.statistic, w.df, w.p_value);
+        return Ok(());
+    }
     if op == "pool" && p == 2 && args.len() <= 2 {
         let df = args
             .get(1)

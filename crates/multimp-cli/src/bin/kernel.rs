@@ -1,41 +1,62 @@
+//! In-process panel benchmark and shared input preparation.
 use multimp_core::*;
-use std::{hint::black_box, time::Instant};
+use std::{
+    env,
+    fs::File,
+    hint::black_box,
+    io::{BufReader, BufWriter, Read, Write},
+    time::Instant,
+};
+
+const M: usize = 16;
 fn main() {
-    let n = 32768;
-    let m = 64;
-    let q: Vec<_> = (0..m * n)
-        .map(|i| ((i * 17 + i / 73) % 1024) as f64 / 256.)
-        .collect();
-    let u: Vec<_> = (0..m * n)
-        .map(|i| ((i * 31 + i / 113) % 512 + 1) as f64 / 512.)
-        .collect();
-    let mut out = vec![Moments::default(); n];
-    for i in 0..12 {
-        let start = Instant::now();
-        pool_batch(black_box(&q), black_box(&u), m, black_box(&mut out)).unwrap();
-        let elapsed = start.elapsed().as_secs_f64();
-        if i >= 3 {
-            println!("{elapsed}");
+    let args: Vec<_> = env::args().collect();
+    if args[1] == "prepare" {
+        let x = read_csv(BufReader::new(File::open(&args[2]).unwrap()), &[]).unwrap();
+        let draws = chained(
+            &x,
+            &[Method::Regression, Method::Pmm(5)],
+            Schedule::Monotone,
+            M,
+            314159,
+        )
+        .unwrap();
+        let mut out = BufWriter::new(File::create(&args[3]).unwrap());
+        for i in 0..x.nrows() {
+            for d in &draws {
+                out.write_all(&d[(i, 1)].to_le_bytes()).unwrap();
+            }
+        }
+        out.flush().unwrap();
+        return;
+    }
+    let n = args[1].parse().unwrap();
+    let series: usize = args[2].parse().unwrap();
+    let mut input = BufReader::new(File::open(&args[3]).unwrap());
+    let mut x = vec![[0.; M]; n * series];
+    for row in &mut x {
+        for v in row {
+            let mut bytes = [0; 8];
+            input.read_exact(&mut bytes).unwrap();
+            *v = f64::from_le_bytes(bytes);
         }
     }
-    for f in [
-        |v: &Moments| v.mean,
-        |v: &Moments| v.within,
-        |v: &Moments| v.between,
-        |v: &Moments| v.total,
-    ] {
-        println!("{}", out.iter().map(f).sum::<f64>());
+    let workers = args[5].parse().unwrap();
+    let mut out = vec![Moments::default(); (n - 20) * series];
+    for i in 0..12 {
+        let start = Instant::now();
+        rolling_pool(black_box(&x), n, 21, workers, black_box(&mut out)).unwrap();
+        black_box(&out);
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        if i >= 3 {
+            println!("{ms}");
+        }
     }
-    let b = pool(&q[..m], &u[..m], Some(37.)).unwrap();
-    println!("{} {} {}", b.df, b.fmi, b.p_value);
-    let estimates: Vec<_> = q[..2 * m]
-        .chunks(2)
-        .map(Vector::from_column_slice)
-        .collect();
-    let cov: Vec<_> = u[..2 * m]
-        .chunks(2)
-        .map(|v| Matrix::from_diagonal(&Vector::from_column_slice(v)))
-        .collect();
-    let w = wald(&estimates, &cov, &Matrix::identity(2, 2), &Vector::zeros(2)).unwrap();
-    println!("{} {}", w.statistic, w.p_value);
+    let mut file = BufWriter::new(File::create(&args[4]).unwrap());
+    for v in out {
+        for a in [v.mean, v.within, v.between, v.total] {
+            file.write_all(&a.to_le_bytes()).unwrap();
+        }
+    }
+    file.flush().unwrap();
 }
