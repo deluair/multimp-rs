@@ -1,0 +1,12 @@
+[package]
+name = "multimp-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/deluair/multimp-rs"
+
+[dependencies]
+nalgebra = {version="0.34", default-features=false, features=["std"]}
+rand="0.9"
+rand_distr="0.5"
+statrs={version="0.18",default-features=false}

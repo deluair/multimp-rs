@@ -1,0 +1,10 @@
+[package]
+name = "multimp-cli"
+version = "0.1.0"
+edition = "2024"
+default-run="multimp-cli"
+license = "MIT"
+repository = "https://github.com/deluair/multimp-rs"
+
+[dependencies]
+multimp-core={path="../multimp-core"}
